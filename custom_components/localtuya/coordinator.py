@@ -428,6 +428,9 @@ class TuyaDevice(TuyaListener, ContextualLogger):
             )
             return
 
+        # warning() drops a message identical to the previous one; every
+        # occurrence of this should reach the log.
+        self._last_warning = ""
         self.warning(
             f"Device acknowledged {payload} but did not apply it ({ex}); "
             "reconnecting and resending once"

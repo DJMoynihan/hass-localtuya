@@ -186,3 +186,17 @@ async def test_coordinator_resets_resend_flag_on_success():
 
     interface.set_dps_confirmed.assert_awaited_once()
     assert device._unconfirmed_resent is False
+
+
+async def test_coordinator_logs_every_unconfirmed_command(caplog):
+    """Repeated identical stalls must each be logged (warning() de-duplicates)."""
+    device, interface = make_device(confirm=True)
+    interface.set_dps_confirmed.side_effect = CommandNotConfirmed("no status")
+
+    for _ in range(2):
+        device._unconfirmed_resent = False
+        await device.set_dps({"1": False})
+        device._pending_status = {}
+
+    warnings = [r for r in caplog.records if "did not apply it" in r.getMessage()]
+    assert len(warnings) == 2
