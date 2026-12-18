@@ -133,6 +133,11 @@ HEARTBEAT_INTERVAL = 8.3
 TIMEOUT_CONNECT = 5
 TIMEOUT_REPLY = 5
 
+
+class CommandNotConfirmed(Exception):
+    """The device acknowledged a control command but never reported the change."""
+
+
 # DPS that are known to be safe to use with update_dps (0x12) command
 UPDATE_DPS_WHITELIST = [18, 19, 20]  # Socket (Wi-Fi)
 
@@ -495,6 +500,8 @@ class TuyaProtocol(asyncio.Protocol, ContextualLogger):
         self.dispatched_dps = {}  # Store payload so we can trigger an event in HA.
         self._last_command_sent = 1  # The time last command was sent
         self._write_lock = asyncio.Lock()  # To serialize writes
+        # Pending set_dps_confirmed() calls: (dps_cache key, expected DPs, future).
+        self._confirm_waiters: list[tuple[str, set[str], asyncio.Future]] = []
         self.enable_debug(enable_debug)
 
     def set_version(self, protocol_version):
@@ -584,6 +591,7 @@ class TuyaProtocol(asyncio.Protocol, ContextualLogger):
                 else:
                     self.dps_cache.setdefault("parent", {})
                     self.dps_cache["parent"].update(dps_payload)
+                self._resolve_confirm_waiters(cid or "parent", dps_payload)
 
             listener = self.listener and self.listener()
             if listener is not None:
@@ -696,6 +704,10 @@ class TuyaProtocol(asyncio.Protocol, ContextualLogger):
         """Clean up session."""
         self.debug(f"Cleaning up session.")
         self.local_key = self.real_local_key
+
+        for _, _, future in self._confirm_waiters:
+            if not future.done():
+                future.set_exception(ConnectionAbortedError("Session closed"))
 
         if self.heartbeater:
             self.heartbeater.cancel()
@@ -881,6 +893,54 @@ class TuyaProtocol(asyncio.Protocol, ContextualLogger):
     async def set_dps(self, dps, cid=None):
         """Set values for a set of datapoints."""
         return await self.exchange(CMDType.CONTROL, dps, nodeID=cid)
+
+    async def set_dps_confirmed(self, dps, cid=None, timeout=TIMEOUT_REPLY):
+        """Set datapoints and wait until the device reports the change.
+
+        Some devices (seen on protocol 3.5) can get into a state where they
+        acknowledge CONTROL commands with an empty payload but never apply
+        them, while still answering heartbeats. An empty ACK alone therefore
+        does not prove the command was applied.
+
+        Only DPs the device has reported before and whose value is changing
+        are checked: devices don't report a DP that didn't change, and DPs
+        never seen in a status may be write-only.
+
+        Raises CommandNotConfirmed if none of those DPs is reported within
+        `timeout` seconds.
+        """
+        key = cid or "parent"
+        cache = self.dps_cache.get(key, {})
+        expected = {
+            str(dp)
+            for dp, value in dps.items()
+            if str(dp) in cache and cache[str(dp)] != value
+        }
+        if not expected:
+            return await self.set_dps(dps, cid=cid)
+
+        future = self.loop.create_future()
+        waiter = (key, expected, future)
+        self._confirm_waiters.append(waiter)
+        try:
+            result = await self.set_dps(dps, cid=cid)
+            try:
+                async with asyncio.timeout(timeout):
+                    await future
+            except TimeoutError:
+                raise CommandNotConfirmed(
+                    f"Device did not report DP(s) {sorted(expected)} within {timeout}s"
+                ) from None
+            return result
+        finally:
+            self._confirm_waiters.remove(waiter)
+
+    def _resolve_confirm_waiters(self, key, dps_payload):
+        """Resolve pending confirmations whose DPs appear in a status update."""
+        reported = {str(dp) for dp in dps_payload}
+        for waiter_key, expected, future in self._confirm_waiters:
+            if waiter_key == key and expected & reported and not future.done():
+                future.set_result(True)
 
     async def subdevices_query(self):
         """Request a list of sub-devices and their status."""

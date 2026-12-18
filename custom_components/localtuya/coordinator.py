@@ -20,6 +20,7 @@ from homeassistant.helpers.dispatcher import (
 
 from .core.cloud_api import TuyaCloudApi
 from .core.pytuya import (
+    CommandNotConfirmed,
     ContextualLogger,
     HEARTBEAT_INTERVAL,
     TIMEOUT_CONNECT,
@@ -90,6 +91,8 @@ class TuyaDevice(TuyaListener, ContextualLogger):
         # last_update_time: Sleep timer, a device that reports the status every x seconds then goes into sleep.
         self._last_update_time = time.monotonic() - 5
         self._pending_status: dict[str, dict[str, Any]] = {}
+        # Set while a command that wasn't confirmed is being resent after a reconnect.
+        self._unconfirmed_resent = False
 
         self.is_closing = False
         self._task_connect: asyncio.Task | None = None
@@ -381,21 +384,61 @@ class TuyaDevice(TuyaListener, ContextualLogger):
             self.gateway.filter_subdevices()
         self.debug("Closed connection", force=True)
 
+    @property
+    def confirm_commands(self):
+        """Return whether control commands must be confirmed by a status report."""
+        return (
+            self._device_config.confirm_commands
+            and not self.is_subdevice
+            and not self.is_write_only
+        )
+
     async def set_status(self):
         """Send self._pending_status payload to device."""
         await self.check_connection()
         if self._interface and self._pending_status:
             payload, self._pending_status = self._pending_status.copy(), {}
             try:
-                await self._interface.set_dps(payload, cid=self._node_id)
+                if self.confirm_commands:
+                    await self._interface.set_dps_confirmed(payload, cid=self._node_id)
+                else:
+                    await self._interface.set_dps(payload, cid=self._node_id)
+                self._unconfirmed_resent = False
                 # bluetooth devices usually does not send updated status payload.
                 # NOTE: This will override the status if the BLE device fails to receive the signal.
                 if self.is_write_only:
                     self.status_updated(payload)
+            except CommandNotConfirmed as ex:
+                await self._handle_unconfirmed(payload, ex)
             except (TimeoutError, Exception) as ex:
                 self.debug(f"Failed to set values {payload} --> {ex}", force=True)
         elif not self.connected:
             self.error(f"Device is not connected.")
+
+    async def _handle_unconfirmed(self, payload: dict, ex: Exception):
+        """The device acknowledged a command without applying it.
+
+        Reconnect (new session) and resend the command once; the resend happens
+        from _make_connection() once the connection is back.
+        """
+        if self._unconfirmed_resent:
+            self._unconfirmed_resent = False
+            self.error(
+                f"Device still did not apply {payload} after reconnecting ({ex}); giving up"
+            )
+            return
+
+        self.warning(
+            f"Device acknowledged {payload} but did not apply it ({ex}); "
+            "reconnecting and resending once"
+        )
+        self._unconfirmed_resent = True
+        # Newer pending values (sent while we were waiting) take priority.
+        self._pending_status = {**payload, **self._pending_status}
+        if self._interface:
+            # Closing the transport triggers connection_lost -> disconnected(),
+            # which starts the normal reconnect task.
+            self._interface.clean_up_session()
 
     async def set_dp(self, state, dp_index):
         """Change value of a DP of the Tuya device."""
